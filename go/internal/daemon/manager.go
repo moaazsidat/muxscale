@@ -1412,6 +1412,9 @@ func (m *Manager) markEnded(running map[int]bool, panes map[string]bool, panesKn
 	}
 }
 
+// adoptablePanes is attach.AdoptableTerminalPanes, swapped out by tests.
+var adoptablePanes = attach.AdoptableTerminalPanes
+
 // terminalPanes lists adoptable emulator panes, but only when this scan found
 // an agent that could use one.
 //
@@ -1419,10 +1422,18 @@ func (m *Manager) markEnded(running map[int]bool, panes map[string]bool, panesKn
 // unadopted agent in a scriptable terminal -- which is every machine where the
 // shims did their job -- that round trip buys nothing, and this loop runs every
 // few seconds forever.
+//
+// An agent whose pane is already adopted is not unadopted, and one with no
+// terminal of its own -- a background process an agent started, still under
+// iTerm2 -- has no pane to adopt. Counting either sent an osascript every
+// three seconds for as long as it ran, and on macOS each of those is a
+// LaunchServices check-in from a counter that does not go back down: over
+// weeks it ran out, and launching apps stopped working until a logout.
 func (m *Manager) terminalPanes(procs []attach.Process) map[string]attach.TermTarget {
 	wanted := false
 	for _, p := range procs {
-		if strings.HasPrefix(p.WritableVia(), "termctl:") && !m.hasWrappedPid(p.Pid) {
+		if strings.HasPrefix(p.WritableVia(), "termctl:") && attach.DevPath(p.TTY) != "" &&
+			!m.hasWrappedPid(p.Pid) && !m.hasAdoptedPane(p) {
 			wanted = true
 			break
 		}
@@ -1430,7 +1441,7 @@ func (m *Manager) terminalPanes(procs []attach.Process) map[string]attach.TermTa
 	if !wanted {
 		return nil
 	}
-	panes, err := attach.AdoptableTerminalPanes()
+	panes, err := adoptablePanes()
 	if err != nil {
 		// Once, not every three seconds. The usual cause is a denied
 		// Automation permission, which is a standing condition: repeating it
@@ -2191,6 +2202,19 @@ func (m *Manager) scanTmux() (map[string]bool, bool) {
 		}
 	}
 	return found, true
+}
+
+// hasAdoptedPane reports whether a terminal pane is already adopted for this
+// very process: same pid, same start time, so a recycled pid does not count.
+func (m *Manager) hasAdoptedPane(p attach.Process) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, t := range m.termctlTargets {
+		if t.Pid == p.Pid && t.Started.Equal(p.Started) {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *Manager) hasWrappedPid(pid int) bool {
