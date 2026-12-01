@@ -85,6 +85,10 @@ type Manager struct {
 	// that covers the common case: an agent already running in an ordinary
 	// terminal window, started long before the daemon, in no multiplexer.
 	termctlTargets map[string]attach.TermTarget
+	// paneLookups is when each process still without a pane was last looked
+	// up in its terminal (terminalPanes), so a lookup that found nothing is
+	// not repeated on every scan.
+	paneLookups map[paneLookup]time.Time
 	// questionMu makes posting a keyboard question one step with checking
 	// that none is up, so two polls cannot post it twice.
 	questionMu sync.Mutex
@@ -134,6 +138,7 @@ func NewManager(reg *Registry, adapters *adapter.Registry, st *store.Store, log 
 		closing:        map[string]bool{},
 		tmuxTargets:    map[string]string{},
 		termctlTargets: map[string]attach.TermTarget{},
+		paneLookups:    map[paneLookup]time.Time{},
 		typedQuestions: map[string]bool{},
 		sampled:        map[string]*vt.Emulator{},
 		screenChanged:  map[string]chan struct{}{},
@@ -1415,6 +1420,17 @@ func (m *Manager) markEnded(running map[int]bool, panes map[string]bool, panesKn
 // adoptablePanes is attach.AdoptableTerminalPanes, swapped out by tests.
 var adoptablePanes = attach.AdoptableTerminalPanes
 
+// paneRetry is how long a process whose pane was looked for and not found
+// waits before it is looked for again.
+const paneRetry = 5 * time.Minute
+
+// paneLookup is one process, by pid and start time, so a recycled pid is
+// another process.
+type paneLookup struct {
+	pid     int
+	started int64
+}
+
 // terminalPanes lists adoptable emulator panes, but only when this scan found
 // an agent that could use one.
 //
@@ -1429,16 +1445,38 @@ var adoptablePanes = attach.AdoptableTerminalPanes
 // three seconds for as long as it ran, and on macOS each of those is a
 // LaunchServices check-in from a counter that does not go back down: over
 // weeks it ran out, and launching apps stopped working until a logout.
+//
+// The same goes for a lookup that fails or finds no pane for the process --
+// iTerm2 answering with a list that does not pair up, say. So each process is
+// looked up when it first appears, and after that only every paneRetry.
 func (m *Manager) terminalPanes(procs []attach.Process) map[string]attach.TermTarget {
-	wanted := false
+	var unadopted []paneLookup
 	for _, p := range procs {
 		if strings.HasPrefix(p.WritableVia(), "termctl:") && attach.DevPath(p.TTY) != "" &&
 			!m.hasWrappedPid(p.Pid) && !m.hasAdoptedPane(p) {
-			wanted = true
-			break
+			unadopted = append(unadopted, paneLookup{p.Pid, p.Started.UnixNano()})
 		}
 	}
-	if !wanted {
+	now := time.Now()
+	due := false
+	m.mu.Lock()
+	last := m.paneLookups
+	// Kept only for processes still waiting, so the map does not grow.
+	m.paneLookups = make(map[paneLookup]time.Time, len(unadopted))
+	for _, k := range unadopted {
+		at, ok := last[k]
+		if !ok || now.Sub(at) >= paneRetry {
+			due = true
+		}
+		m.paneLookups[k] = at
+	}
+	if due {
+		for k := range m.paneLookups {
+			m.paneLookups[k] = now
+		}
+	}
+	m.mu.Unlock()
+	if !due {
 		return nil
 	}
 	panes, err := adoptablePanes()
