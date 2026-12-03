@@ -39,12 +39,13 @@ type pushSender interface {
 }
 
 type notifier struct {
-	reg     *Registry
-	store   *store.Store
-	notary  pushSender
-	policy  *push.Policy
-	machine string
-	now     func() time.Time
+	reg       *Registry
+	store     *store.Store
+	notary    pushSender
+	policy    *push.Policy
+	machine   string
+	now       func() time.Time
+	startedAt time.Time
 
 	mu     sync.Mutex
 	recent []pushRecord
@@ -66,7 +67,10 @@ func newNotifier(reg *Registry, st *store.Store, notary pushSender) *notifier {
 	if i := strings.IndexByte(machine, '.'); i > 0 {
 		machine = machine[:i]
 	}
-	return &notifier{reg: reg, store: st, notary: notary, policy: push.NewPolicy(), machine: machine, now: time.Now}
+	return &notifier{
+		reg: reg, store: st, notary: notary, policy: push.NewPolicy(),
+		machine: machine, now: time.Now, startedAt: time.Now(),
+	}
 }
 
 func (n *notifier) run(ctx context.Context) {
@@ -91,6 +95,11 @@ func (n *notifier) consider(c Change) {
 			return
 		}
 		a := *c.Approval
+		// A pending question or prompt rediscovered from before this daemon
+		// started was already open before the restart; don't re-buzz for it.
+		if !a.AskedAt.IsZero() && a.AskedAt.Before(n.startedAt) {
+			return
+		}
 		time.AfterFunc(pushSettle, func() {
 			if _, pending := n.reg.Approval(a.ID); !pending {
 				return
@@ -107,6 +116,16 @@ func (n *notifier) consider(c Change) {
 			return
 		}
 		id, since := c.Session.ID, c.Session.StateSince
+		// On restart or first discovery, sessions that were already waiting
+		// transition from UNKNOWN/STARTING/DETACHED to WAITING_INPUT. Never
+		// push for waits that began before startup, or for inferred reads of
+		// sessions we never saw running.
+		if !since.IsZero() && since.Before(n.startedAt) {
+			return
+		}
+		if isAdoptionPrev(c.Prev) && c.Session.Guess.Confidence < 1 {
+			return
+		}
 		time.AfterFunc(pushSettle, func() {
 			sess, ok := n.reg.Get(id)
 			if !ok || sess.State != protocol.StateWaitingInput || !sess.StateSince.Equal(since) {
@@ -114,6 +133,17 @@ func (n *notifier) consider(c Change) {
 			}
 			n.notify(sess, push.WaitingContent(sess, n.lastWords(id), n.machine), sess.Guess.Confidence)
 		})
+	}
+}
+
+// isAdoptionPrev reports whether prev is a pre-observation state (newly
+// created or restored after restart) rather than a running turn.
+func isAdoptionPrev(prev protocol.SessionState) bool {
+	switch prev {
+	case "", protocol.StateUnknown, protocol.StateStarting, protocol.StateDetached:
+		return true
+	default:
+		return false
 	}
 }
 

@@ -252,3 +252,64 @@ func TestAStartedSessionDoesntNotify(t *testing.T) {
 		t.Fatal("notified that a session had started")
 	}
 }
+
+// Restoring sessions after a daemon restart transitions already-waiting
+// sessions from UNKNOWN -> WAITING_INPUT with their historical StateSince.
+// None of them should re-buzz the phone.
+func TestPreExistingWaitDoesntNotifyOnRestart(t *testing.T) {
+	h := newPushHarness(t)
+	old := h.n.startedAt.Add(-time.Hour)
+	for _, conf := range []float64{0.9, 1.0} {
+		s := h.reg.Update("s1", func(s *protocol.Session) {
+			s.State, s.StateSince = protocol.StateWaitingInput, old
+			s.Guess = protocol.StateGuess{State: protocol.StateWaitingInput, Confidence: conf, Reason: "the agent's turn is over"}
+		})
+		h.n.consider(Change{Kind: ChangeStateChange, Session: s, Prev: protocol.StateUnknown})
+	}
+	time.Sleep(3 * pushSettle)
+	if n := len(h.notary.all()); n != 0 {
+		t.Fatalf("%d notification(s) sent for waits predating daemon startup", n)
+	}
+}
+
+// Adopting an already-idle session via inference (never observed RUNNING)
+// must not push even if its timestamp is recent.
+func TestAdoptedIdleSessionDoesntNotify(t *testing.T) {
+	h := newPushHarness(t)
+	s := h.reg.Update("s1", func(s *protocol.Session) {
+		s.State, s.StateSince = protocol.StateWaitingInput, time.Now()
+		s.Guess = protocol.StateGuess{State: protocol.StateWaitingInput, Confidence: 0.9, Reason: "the agent's turn is over"}
+	})
+	h.n.consider(Change{Kind: ChangeStateChange, Session: s, Prev: protocol.StateUnknown})
+	time.Sleep(3 * pushSettle)
+	if n := len(h.notary.all()); n != 0 {
+		t.Fatalf("%d notification(s) sent when adopting an already-idle session", n)
+	}
+}
+
+// A pre-existing keyboard prompt rediscovered after restart must not re-buzz.
+func TestPreExistingApprovalDoesntNotifyOnRestart(t *testing.T) {
+	h := newPushHarness(t)
+	a := &protocol.ApprovalRequest{
+		ID: "ap-old", SessionID: "s1", Kind: "question", Subject: "Which port?",
+		AskedAt: h.n.startedAt.Add(-10 * time.Minute),
+	}
+	h.reg.AskApproval(a)
+	h.n.consider(Change{Kind: ChangeApprovalAsk, Approval: a})
+	time.Sleep(3 * pushSettle)
+	if n := len(h.notary.all()); n != 0 {
+		t.Fatalf("%d notification(s) sent for an approval predating daemon startup", n)
+	}
+}
+
+// A genuine live hook arriving right after restart (before discovery has seen
+// RUNNING) still notifies because it is authoritative and happened after start.
+func TestLiveHookAfterRestartStillNotifies(t *testing.T) {
+	h := newPushHarness(t)
+	s := h.reg.Update("s1", func(s *protocol.Session) {
+		s.State, s.StateSince = protocol.StateWaitingInput, time.Now()
+		s.Guess = protocol.StateGuess{State: protocol.StateWaitingInput, Confidence: 1, Reason: "turn complete"}
+	})
+	h.n.consider(Change{Kind: ChangeStateChange, Session: s, Prev: protocol.StateUnknown})
+	eventually(t, func() bool { return len(h.notary.all()) == 1 })
+}
