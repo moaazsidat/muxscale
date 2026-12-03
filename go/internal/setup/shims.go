@@ -46,7 +46,10 @@ type ShimPlan struct {
 	AlreadyOnPath bool
 }
 
-// shimTemplate re-execs the real binary under muxscale.
+// shimTemplate resolves the real binary dynamically on PATH (skipping its own
+// shim directory) and re-execs it under muxscale. Falling back to the symlink
+// path seen at install time keeps auto-updated binaries (Claude Code, Homebrew,
+// nvm/mise) working without re-running `muxscale up --shims`.
 //
 // `exec` matters: without it, the shim's shell would sit between the terminal
 // and the agent, breaking job control and signal delivery.
@@ -55,7 +58,35 @@ const shimTemplate = `#!/bin/sh
 # Wraps %s so muxscale can monitor it and deliver remote replies.
 # Remove this file, or unset the PATH entry, to disable.
 
+NAME=%s
 REAL=%s
+
+SHIM_DIR=$(dirname -- "$0")
+while [ "${SHIM_DIR%%/}" != "$SHIM_DIR" ] && [ "$SHIM_DIR" != "/" ]; do
+  SHIM_DIR=${SHIM_DIR%%/}
+done
+SHIM_PHYS=$(CDPATH= cd -- "$SHIM_DIR" 2>/dev/null && pwd -P)
+
+FOUND=""
+OLD_IFS=$IFS
+IFS=:
+set -f
+for d in $PATH; do
+  [ -n "$d" ] || d=.
+  while [ "${d%%/}" != "$d" ] && [ "$d" != "/" ]; do
+    d=${d%%/}
+  done
+  case "$d" in
+    "$SHIM_DIR"|"$SHIM_PHYS") continue ;;
+  esac
+  if [ -x "$d/$NAME" ] && [ ! -d "$d/$NAME" ]; then
+    FOUND="$d/$NAME"
+    break
+  fi
+done
+set +f
+IFS=$OLD_IFS
+[ -n "$FOUND" ] && REAL=$FOUND
 
 # Already inside a muxscale-wrapped session: run the real binary directly, or
 # we would wrap ourselves forever.
@@ -102,27 +133,48 @@ func BuildShimPlan(agents []string) (*ShimPlan, error) {
 	return plan, nil
 }
 
-// resolveRealBinary finds an agent's true path, skipping our own shim dir so
-// re-running install cannot make a shim point at itself.
+// resolveRealBinary finds an agent's path on PATH, skipping our own shim dir
+// so re-running install cannot make a shim point at itself.
+//
+// Unlike filepath.EvalSymlinks, this preserves the symlink path on PATH (such
+// as ~/.local/bin/claude or /opt/homebrew/bin/codex) so versioned auto-updates
+// and package upgrades do not leave the shim pinned to a pruned binary.
 func resolveRealBinary(name, shimDir string) (string, error) {
-	path := os.Getenv("PATH")
-	var kept []string
-	for _, p := range strings.Split(path, string(os.PathListSeparator)) {
-		if p == "" || filepath.Clean(p) == filepath.Clean(shimDir) {
+	cleanShim := filepath.Clean(shimDir)
+	physShim, err := filepath.EvalSymlinks(cleanShim)
+	if err != nil {
+		physShim = cleanShim
+	}
+
+	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
+		if dir == "" {
 			continue
 		}
-		kept = append(kept, p)
+		cleanDir := filepath.Clean(dir)
+		if cleanDir == cleanShim {
+			continue
+		}
+		if physDir, err := filepath.EvalSymlinks(cleanDir); err == nil && physDir == physShim {
+			continue
+		}
+		cand := filepath.Join(cleanDir, name)
+		fi, err := os.Stat(cand)
+		if err != nil || fi.IsDir() || fi.Mode().Perm()&0o111 == 0 {
+			continue
+		}
+		// Reject a symlink whose target resolves back into shimDir.
+		if target, err := filepath.EvalSymlinks(cand); err == nil {
+			targetDir := filepath.Clean(filepath.Dir(target))
+			if targetDir == cleanShim || targetDir == physShim {
+				continue
+			}
+		}
+		if abs, err := filepath.Abs(cand); err == nil {
+			return abs, nil
+		}
+		return cand, nil
 	}
-
-	old := os.Getenv("PATH")
-	defer os.Setenv("PATH", old)
-	_ = os.Setenv("PATH", strings.Join(kept, string(os.PathListSeparator)))
-
-	real, err := exec.LookPath(name)
-	if err != nil {
-		return "", err
-	}
-	return filepath.EvalSymlinks(real)
+	return "", &exec.Error{Name: name, Err: exec.ErrNotFound}
 }
 
 // Apply writes the shims.
@@ -131,7 +183,7 @@ func (p *ShimPlan) Apply() error {
 		return err
 	}
 	for name, real := range p.Agents {
-		content := fmt.Sprintf(shimTemplate, shimMarker, name, shellQuote(real))
+		content := fmt.Sprintf(shimTemplate, shimMarker, name, shellQuote(name), shellQuote(real))
 		path := filepath.Join(p.Dir, name)
 		if err := os.WriteFile(path, []byte(content), 0o755); err != nil {
 			return fmt.Errorf("writing shim for %s: %w", name, err)

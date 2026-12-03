@@ -2,6 +2,7 @@ package setup
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -132,6 +133,122 @@ func TestShimQuotesPathsWithSpaces(t *testing.T) {
 	b, _ := os.ReadFile(filepath.Join(dir, "claude"))
 	if !strings.Contains(string(b), `REAL="/Applications/My Tools/claude"`) {
 		t.Errorf("path with spaces was not quoted:\n%s", b)
+	}
+}
+
+// Agents that auto-update through versioned symlinks (like ~/.local/bin/claude
+// -> versions/2.1.x) must not be pinned to the dereferenced version target, and
+// switching PATH entries (nvm, mise, Homebrew) must take effect dynamically.
+func TestShimFollowsSymlinkUpgradesAndPathChanges(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX sh shims")
+	}
+	root := t.TempDir()
+	shimDir := filepath.Join(root, "shims")
+	binDir := filepath.Join(root, "My Tools")
+	versionsDir := filepath.Join(root, "versions")
+	altBinDir := filepath.Join(root, "alt bin")
+	for _, d := range []string{shimDir, binDir, versionsDir, altBinDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	v1 := filepath.Join(versionsDir, "1.0")
+	v2 := filepath.Join(versionsDir, "2.0")
+	alt := filepath.Join(altBinDir, "myagent")
+	if err := os.WriteFile(v1, []byte("#!/bin/sh\necho v1:$*\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(v2, []byte("#!/bin/sh\necho v2:$*\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(alt, []byte("#!/bin/sh\necho alt:$*\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(binDir, "myagent")
+	if err := os.Symlink(v1, link); err != nil {
+		t.Fatal(err)
+	}
+
+	// BuildShimPlan must preserve the symlink path rather than pinning versions/1.0.
+	t.Setenv("PATH", shimDir+":"+binDir+":/usr/bin:/bin")
+	resolved, err := resolveRealBinary("myagent", shimDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resolved != link {
+		t.Fatalf("resolveRealBinary = %q, want symlink %q (not dereferenced target)", resolved, link)
+	}
+
+	plan := &ShimPlan{Dir: shimDir, Agents: map[string]string{"myagent": resolved}}
+	if err := plan.Apply(); err != nil {
+		t.Fatal(err)
+	}
+	shimPath := filepath.Join(shimDir, "myagent")
+
+	runShim := func(pathEnv string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command(shimPath, args...)
+		cmd.Env = []string{"PATH=" + pathEnv}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("shim failed (PATH=%q): %v\n%s", pathEnv, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	// 1. Auto-update swaps symlink to v2 and deletes v1: shim runs v2.
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(v2, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(v1); err != nil {
+		t.Fatal(err)
+	}
+	if got := runShim(shimDir+"/:"+binDir+":/usr/bin:/bin", "hello"); got != "v2:hello" {
+		t.Errorf("after symlink upgrade: got %q, want v2:hello", got)
+	}
+
+	// 2. PATH switches to another version directory (e.g. nvm/mise): shim picks it up dynamically.
+	if got := runShim(shimDir+":"+altBinDir+":"+binDir+":/usr/bin:/bin", "hi"); got != "alt:hi" {
+		t.Errorf("after PATH switch: got %q, want alt:hi", got)
+	}
+
+	// 3. Even if PATH omits the agent's dir, fallback still hits the stable symlink (v2).
+	if got := runShim(shimDir+":/usr/bin:/bin", "fb"); got != "v2:fb" {
+		t.Errorf("fallback with stripped PATH: got %q, want v2:fb", got)
+	}
+}
+
+func TestResolveRealBinarySkipsSymlinkIntoShimDir(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks")
+	}
+	root := t.TempDir()
+	shimDir := filepath.Join(root, "shims")
+	linkDir := filepath.Join(root, "links")
+	realDir := filepath.Join(root, "real")
+	for _, d := range []string{shimDir, linkDir, realDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	shimFile := filepath.Join(shimDir, "tool")
+	realFile := filepath.Join(realDir, "tool")
+	_ = os.WriteFile(shimFile, []byte("#!/bin/sh\n"), 0o755)
+	_ = os.WriteFile(realFile, []byte("#!/bin/sh\n"), 0o755)
+	_ = os.Symlink(shimFile, filepath.Join(linkDir, "tool"))
+
+	t.Setenv("PATH", linkDir+":"+realDir)
+	got, err := resolveRealBinary("tool", shimDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != realFile {
+		t.Errorf("got %q, want %q", got, realFile)
 	}
 }
 
